@@ -63,11 +63,13 @@ import com.ezhou.adbconnect.MetricsSnapshot
 import com.ezhou.adbconnect.NetworkGate
 import com.ezhou.adbconnect.StayAwake
 import com.ezhou.adbconnect.TokenStore
+import com.ezhou.adbconnect.WirelessDebugging
 import com.ezhou.adbconnect.clearStagedUpdateIfInstalled
 import com.ezhou.adbconnect.commitStagedUpdate
+import com.ezhou.adbconnect.net.isListeningOnThisDevice
 import com.ezhou.adbconnect.pendingUpdateFile
 import com.ezhou.adbconnect.service.AdbControlService
-import com.ezhou.adbconnect.service.isAdbServiceListening
+import com.ezhou.adbconnect.service.LISTEN_PORT
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -180,14 +182,14 @@ private fun AdbConnectScreen(onInstallUpdate: () -> Unit) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 val (serviceRunning, metricsSnapshot) = withContext(Dispatchers.IO) {
-                    isAdbServiceListening() to Metrics.snapshot(context)
+                    isListeningOnThisDevice(LISTEN_PORT) to Metrics.snapshot(context)
                 }
-                val status = AdbControlService.currentStatus(context, resolvePort = false)
+                val status = WirelessDebugging.statusWithoutPort(context)
                 state = state.copy(
                     serviceRunning = serviceRunning,
-                    permissionGranted = status.optBoolean("permissionGranted"),
-                    debuggingEnabled = status.optBoolean("debuggingEnabled"),
-                    port = if (status.isNull("port")) null else status.optInt("port"),
+                    permissionGranted = status.permissionGranted,
+                    debuggingEnabled = status.enabled,
+                    port = state.port.takeIf { status.enabled },
                     dozeExempt = isIgnoringBatteryOptimizations(context),
                     metrics = metricsSnapshot,
                     pendingUpdate = pendingUpdateFile(context).exists(),
@@ -215,7 +217,7 @@ private fun AdbConnectScreen(onInstallUpdate: () -> Unit) {
 
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             StatusRow("Service running", if (state.serviceRunning) "yes" else "no")
-            StatusRow("Listen port", AdbControlService.LISTEN_PORT.toString())
+            StatusRow("Listen port", LISTEN_PORT.toString())
             StatusRow("WRITE_SECURE_SETTINGS granted", if (state.permissionGranted) "yes" else "no")
             StatusRow("Wireless debugging", if (state.debuggingEnabled) "on" else "off")
             StatusRow("Debugging port", state.port?.toString() ?: "unknown")
@@ -296,13 +298,13 @@ private fun AdbConnectScreen(onInstallUpdate: () -> Unit) {
                 scope.launch {
                     Metrics.record(context, MetricEvent.ENABLE_MANUAL)
                     state = state.copy(busy = true, lastError = null)
-                    val status = AdbControlService.enableAndResolve(context)
+                    val status = WirelessDebugging.enable(context)
                     state = state.copy(
                         busy = false,
-                        permissionGranted = status.optBoolean("permissionGranted"),
-                        debuggingEnabled = status.optBoolean("debuggingEnabled"),
-                        port = if (status.isNull("port")) null else status.optInt("port"),
-                        lastError = status.optString("error", "").ifEmpty { null },
+                        permissionGranted = status.permissionGranted,
+                        debuggingEnabled = status.enabled,
+                        port = status.port,
+                        lastError = status.error,
                     )
                 }
             },

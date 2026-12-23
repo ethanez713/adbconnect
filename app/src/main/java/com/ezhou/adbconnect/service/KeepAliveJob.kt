@@ -11,9 +11,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.ezhou.adbconnect.MetricEvent
 import com.ezhou.adbconnect.Metrics
-import java.io.IOException
-import java.net.InetSocketAddress
-import java.net.Socket
+import com.ezhou.adbconnect.net.isListeningOnThisDevice
 import kotlin.concurrent.thread
 
 private const val TAG = "KeepAliveJob"
@@ -24,7 +22,7 @@ private const val INTERVAL_MS = 15 * 60 * 1000L
  * The rung that catches the process dying between events. Foreground + START_STICKY + the boot
  * receiver all restart the service on an *event* (launch, reboot, redelivery); none of them fire
  * when Android reclaims the process under memory pressure while the phone sits idle -- which is
- * exactly when the PC later finds port [AdbControlService.LISTEN_PORT] refusing connections. A
+ * exactly when the PC later finds port [LISTEN_PORT] refusing connections. A
  * persisted periodic job is scheduled at the system level, so it runs in a fresh process even
  * after the app's own is gone, and re-launches the service if its socket has stopped answering.
  *
@@ -63,8 +61,8 @@ class KeepAliveJob : JobService() {
     }
 }
 
-fun ensureServiceRunning(context: Context) {
-    if (isAdbServiceListening()) return
+private fun ensureServiceRunning(context: Context) {
+    if (isListeningOnThisDevice(LISTEN_PORT)) return
     try {
         ContextCompat.startForegroundService(context, Intent(context, AdbControlService::class.java))
         Metrics.record(context, MetricEvent.SERVICE_KEEPALIVE_RESTART)
@@ -75,13 +73,3 @@ fun ensureServiceRunning(context: Context) {
         Log.w(TAG, "could not restart service from background", e)
     }
 }
-
-fun isAdbServiceListening(): Boolean =
-    try {
-        Socket().use {
-            it.connect(InetSocketAddress("127.0.0.1", AdbControlService.LISTEN_PORT), 500)
-            true
-        }
-    } catch (e: IOException) {
-        false
-    }
