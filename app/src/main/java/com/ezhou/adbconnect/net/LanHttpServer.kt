@@ -20,6 +20,7 @@ private const val MAX_CONNECTIONS = 16
 private const val MAX_HEAD_BYTES = 16 * 1024
 private const val READ_TIMEOUT_MS = 10_000
 private const val REBIND_DELAY_MS = 30_000L
+private const val STOP_TIMEOUT_MS = 1_000L
 
 internal class HttpRequest(
     val method: String,
@@ -56,27 +57,41 @@ internal class LanHttpServer(
     @Volatile
     private var serverSocket: ServerSocket? = null
 
+    private var acceptThread: Thread? = null
+
     private val connectionSlots = Semaphore(MAX_CONNECTIONS)
 
     fun start() {
         running = true
-        thread(name = "adbconnect-accept") {
-            while (running) {
-                try {
-                    listen()
-                } catch (e: IOException) {
-                    if (!running) return@thread
-                    Log.e(TAG, "listener on $port failed; binding again in ${rebindDelayMs}ms", e)
-                    onListenFailed()
-                    Thread.sleep(rebindDelayMs)
-                }
+        acceptThread = thread(name = "adbconnect-accept") {
+            try {
+                listenUntilStopped()
+            } catch (e: InterruptedException) {
+                // stop() cutting the wait before a rebind short.
             }
         }
     }
 
+    /** Waits for the accept thread, because closing a socket another thread is blocked on frees the
+     * port only once that thread has let go, and a replacement may bind it straight away. */
     fun stop() {
         running = false
         runCatching { serverSocket?.close() }
+        acceptThread?.interrupt()
+        acceptThread?.join(STOP_TIMEOUT_MS)
+    }
+
+    private fun listenUntilStopped() {
+        while (running) {
+            try {
+                listen()
+            } catch (e: IOException) {
+                if (!running) return
+                Log.e(TAG, "listener on $port failed; binding again in ${rebindDelayMs}ms", e)
+                onListenFailed()
+                Thread.sleep(rebindDelayMs)
+            }
+        }
     }
 
     private fun listen() {

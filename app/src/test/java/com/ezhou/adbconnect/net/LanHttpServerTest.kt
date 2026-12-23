@@ -119,13 +119,15 @@ class LanHttpServerTest {
     }
 
     @Test
-    fun stoppingReleasesThePort() {
-        start()
-        get("/status")
-        server!!.stop()
-        ServerSocket().use {
-            it.reuseAddress = true
-            it.bind(InetSocketAddress(listenPort))
+    fun aReplacementCanBindAsSoonAsStopReturns() {
+        repeat(200) {
+            start()
+            connect().close()
+            server!!.stop()
+            ServerSocket().use {
+                it.reuseAddress = true
+                it.bind(InetSocketAddress(listenPort))
+            }
         }
     }
 
