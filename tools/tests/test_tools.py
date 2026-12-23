@@ -6,6 +6,7 @@ its token or the LAN.
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -32,6 +33,8 @@ case "$*" in
     else echo "failed to connect to $2"; fi ;;
   "disconnect "*) sed -i "/^$2\t/d" "$HOME/attached" ;;
   "shell dumpsys window") [ -e "$HOME/unlocked" ] || echo "isKeyguardShowing=true" ;;
+  "shell run-as com.ezhou.adbconnect cat files/token.txt") cat "$HOME/phone-token" 2>/dev/null ;;
+  "shell ip route get 1.1.1.1") echo "1.1.1.1 via 10.0.0.1 dev wlan0 src 10.0.0.5 uid 2000" ;;
   "shell wm size") printf 'Physical size: 1440x3120\nOverride size: 1080x2340\n' ;;
   shell) cat >> "$HOME/adb.stdin"; touch "$HOME/unlocked" ;;
 esac
@@ -94,6 +97,11 @@ class ToolTest(unittest.TestCase):
         phone = FakePhone(**kwargs)
         self.addCleanup(phone.close)
         return phone
+
+    def attach(self, *phones):
+        """Each phone is (transport, hardware serial)."""
+        self.write("attached", "".join(f"{t}\tdevice\n" for t, _ in phones))
+        self.write("serials", "".join(f"{t} {s}\n" for t, s in phones))
 
     def run_tool(self, name, *args, **env):
         return subprocess.run(
@@ -174,11 +182,6 @@ class AdbpushTest(ToolTest):
 
 
 class AconnectTest(ToolTest):
-    def attach(self, *phones):
-        """Each phone is (transport, hardware serial)."""
-        self.write("attached", "".join(f"{t}\tdevice\n" for t, _ in phones))
-        self.write("serials", "".join(f"{t} {s}\n" for t, s in phones))
-
     def register(self, text):
         self.write(".config/adbconnect-devices", text)
 
@@ -229,6 +232,47 @@ class AconnectTest(ToolTest):
         self.assertEqual((self.home / "adb.stdin").read_text(), "input text 864209\n")
         self.assertNotIn("864209", log + result.stdout + result.stderr)
         self.assertIn("input swipe 540 1872 540 585", log)
+
+
+class BootstrapTest(ToolTest):
+    def setUp(self):
+        super().setUp()
+        shutil.copytree(TOOLS, self.home / "repo/tools")
+        self.write("repo/app/build/outputs/apk/debug/app-debug.apk", "PK")
+        self.write("phone-token", "fresh-token\n")
+
+    def bootstrap(self, *args):
+        return self.run_tool(self.home / "repo/tools/bootstrap.sh", *args)
+
+    def test_sets_up_the_one_phone_and_keeps_its_token_private(self):
+        self.attach(("emulator-5554", "EMULATOR"), (TLS.format("MAIN"), "MAIN"), ("10.0.0.5:41000", "MAIN"))
+        result = self.bootstrap()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        token = self.config / "adbconnect-token"
+        self.assertEqual(token.read_text(), "fresh-token")
+        self.assertEqual(token.stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.config / "adbconnect").read_text(), "IP=10.0.0.5\n")
+        for tool in ("aconnect", "adbwake", "adbpush"):
+            self.assertTrue(os.access(self.home / ".local/bin" / tool, os.X_OK))
+        log = (self.home / "adb.log").read_text()
+        self.assertIn("WRITE_SECURE_SETTINGS", log)
+        self.assertNotIn("-s emulator-5554", log)
+
+    def test_several_phones_need_a_serial(self):
+        self.attach(("USB1", "MAIN"), ("USB2", "SPARE"))
+        self.assertEqual(self.bootstrap().returncode, 1)
+        self.assertNotIn("install", (self.home / "adb.log").read_text())
+        self.assertEqual(self.bootstrap("USB2").returncode, 0)
+        self.assertIn("-s USB2 install", (self.home / "adb.log").read_text())
+
+    def test_an_unreadable_token_is_reported_and_the_old_one_kept(self):
+        self.attach(("USB1", "MAIN"))
+        self.write("phone-token", "")
+        self.script("bin/sleep", "#!/bin/sh\n")
+        result = self.bootstrap()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("could not read token.txt", result.stderr)
+        self.assertEqual((self.config / "adbconnect-token").read_text(), TOKEN)
 
 
 if __name__ == "__main__":
