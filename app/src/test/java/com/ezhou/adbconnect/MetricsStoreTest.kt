@@ -98,4 +98,23 @@ class MetricsStoreTest {
             assertEquals(0L, it.last30)
         }
     }
+
+    @Test
+    fun anUnwritableDirectoryKeepsCountingInMemory() {
+        val store = storeAt(File(tempFolder.root, "missing/metrics.json"), LocalDate.of(2026, 8, 21))
+
+        store.record(MetricEvent.AUTH_REJECTED)
+        store.record(MetricEvent.AUTH_REJECTED)
+
+        assertEquals(2L, store.snapshot().counts.getValue(MetricEvent.AUTH_REJECTED).total)
+    }
+
+    @Test
+    fun anOutOfRangeDateIsTreatedAsCorrupt() {
+        val file = File(tempFolder.root, "metrics.json")
+        val today = LocalDate.of(2026, 8, 21)
+        file.writeText("{\"since\": ${Long.MAX_VALUE}, \"counts\": {}}")
+
+        assertEquals(today, storeAt(file, today).snapshot().since)
+    }
 }

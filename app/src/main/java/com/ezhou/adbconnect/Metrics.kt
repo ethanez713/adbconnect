@@ -3,9 +3,9 @@ package com.ezhou.adbconnect
 import android.content.Context
 import android.util.Log
 import java.io.File
+import java.io.IOException
 import java.time.LocalDate
 import java.util.concurrent.Executors
-import org.json.JSONException
 import org.json.JSONObject
 
 private const val TAG = "Metrics"
@@ -74,7 +74,13 @@ internal class MetricsStore(
         days[today] = (days[today] ?: 0L) + 1L
         totals[event.id] = (totals[event.id] ?: 0L) + 1L
         prune(today)
-        persist()
+        try {
+            persist()
+        } catch (e: IOException) {
+            // An uncaught throw here would take the process, and the listener with it, down over a
+            // full disk. The counts stay in memory and go out with the next write.
+            Log.w(TAG, "could not write metrics", e)
+        }
     }
 
     @Synchronized
@@ -115,13 +121,8 @@ internal class MetricsStore(
                 }
                 counts[eventId] = days
             }
-        } catch (e: JSONException) {
-            Log.w(TAG, "corrupt metrics file, starting fresh", e)
-            since = clock()
-            counts.clear()
-            totals.clear()
-        } catch (e: NumberFormatException) {
-            Log.w(TAG, "corrupt metrics file, starting fresh", e)
+        } catch (e: Exception) {
+            Log.w(TAG, "unreadable metrics file, starting fresh", e)
             since = clock()
             counts.clear()
             totals.clear()
@@ -153,16 +154,15 @@ internal class MetricsStore(
         }
         val tmp = File(file.parentFile, "${file.name}.tmp")
         tmp.writeText(json.toString())
-        tmp.renameTo(file)
+        if (!tmp.renameTo(file)) throw IOException("could not replace $file")
     }
 }
 
 object Metrics {
     private val stores = mutableMapOf<String, MetricsStore>()
 
-    /** Callers are the service's onCreate, a BroadcastReceiver's onReceive and the UI's enable
-     * path -- all main-thread, none able to afford a disk write inline. Single-threaded so the
-     * store's writes stay ordered. */
+    /** Many callers are on the main thread and none can afford a disk write inline. Single-threaded
+     * so the store's writes stay ordered. */
     private val writer = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "metrics-writer").apply { isDaemon = true }
     }
