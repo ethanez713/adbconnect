@@ -22,7 +22,7 @@ Deliberate choices, not accidents:
   before the bytes reach the installer, so a token-holder cannot push arbitrary malware without
   the signing key, only a genuine rebuild of *this* app. Second, the app **cannot install
   silently** — it holds `REQUEST_INSTALL_PACKAGES`, not the system-only install permission, so
-  the system's install-confirm screen and the user's tap are unavoidable. The feature removes
+  the system's install-confirm screen and the user's tap stay in the way. The feature removes
   the "sideload it by hand from Downloads" step, not the confirmation. The upload is size-capped
   and streamed to disk, and like every other path cannot crash the listener.
 - **`AwakeReceiver` is exported but gated on `DUMP`**, which `shell` holds and no third-party app
@@ -33,7 +33,10 @@ Deliberate choices, not accidents:
 - **`allowBackup="false"`**, so the token cannot be lifted out with `adb backup`.
 - **No request can crash the listener.** It is the only thing reachable when the phone is
   otherwise unreachable, so an uncaught throw on a connection thread — which on Android kills
-  the whole process — must never be possible.
+  the whole process — must never be possible. Concurrent connections are capped and a request has
+  a deadline to arrive, so a peer cannot exhaust the process's threads.
+- **The tools keep secrets off command lines.** The token and a phone's PIN are passed on stdin,
+  because any process on the PC can read another's arguments.
 
 Known and accepted, on a home LAN:
 

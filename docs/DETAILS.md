@@ -5,7 +5,7 @@ the [README](../README.md); the threat model is in [SECURITY.md](SECURITY.md).
 
 ## Parts
 
-**The app** (`app/`) — a foreground service holding a hand-rolled HTTP listener on a fixed
+**The app** (`app/`) — a foreground service holding a small HTTP listener on a fixed
 port, `47821`. Foreground so Android will not kill the process; battery-optimisation exempt
 so Doze does not drop inbound packets to it. It holds `WRITE_SECURE_SETTINGS`, which apps
 cannot request at runtime and can only be granted over a working adb connection — that
@@ -32,7 +32,7 @@ just the PC's, is what recovers a network that hands the phone and PC addresses 
 `/24`s but still routes between them — a mesh or a main+guest split.
 
 **`tools/adbpush`** — the update channel for when adb itself cannot be revived. It finds the
-app's listener the same way `adbwake` does (shared `tools/lib/locate.sh`), then `POST`s an APK to
+app's listener the same way `adbwake` does (`tools/lib/locate.sh`), then `POST`s an APK to
 `/install`. The phone ends up one tap from the new build — a notification, or an in-app button —
 without ever needing a working adb connection. It cannot install silently; see below.
 
@@ -40,7 +40,7 @@ without ever needing a working adb connection. It cannot install silently; see b
 idles Wi-Fi, which is when adb stops answering. `aconnect serial` and a successful `aconnect`
 ping the app, which lights a dark screen and holds Developer options' *Stay awake* on for a
 sliding window (default 30 min, set in the app); every ping pushes the deadline out. Charging
-only, because that setting is a no-op on battery. The app owns the setting while the feature is
+only, because that setting is a no-op on battery. One UI ignores the wake while Do Not Disturb is on. The app owns the setting while the feature is
 on and clears it at expiry unless something else changed it first.
 
 **Allowed networks** (`NetworkGate.kt`) — Android 17 resumes wireless debugging on every Wi-Fi
@@ -53,7 +53,8 @@ permissions `bootstrap.sh` grants, plus Location switched on.
 
 **`tools/bootstrap.sh`** — one-shot setup, run while adb is already connected. Installs the
 APK, grants the permission, exempts the app from battery optimisation, pulls the auth token
-off the device, and symlinks both tools into `~/.local/bin`.
+off the device, and symlinks the tools into `~/.local/bin`. With several phones attached, pass the
+serial of the one to set up.
 
 ## State
 
@@ -97,4 +98,4 @@ while the PC is on Wi-Fi. Knowing the phone's IP does not help: the problem is r
 not discovery, and nothing on the phone is reachable inbound. The sweep tries every `/24` the
 phone has lived on, so a *routable* split (mesh, main+guest) recovers unattended; a
 *non-routable* one needs the two put on one subnet — the phone's hotspot, USB, or a Tailscale
-tailnet — and `aconnect` now says so instead of claiming the phone's address is unknown.
+tailnet.

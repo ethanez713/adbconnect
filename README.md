@@ -26,8 +26,8 @@ networks you allow, and can push an updated build of itself when adb cannot be r
 
 ## Setup
 
-JDK 17 and the Android SDK on a Linux or WSL host, with the phone connected over adb once
-(USB or a paired wireless session):
+JDK 17, the Android SDK, `curl`, `jq` and `python3` on a Linux or WSL host, `~/.local/bin` on
+`PATH`, and the phone connected over adb once (USB or a paired wireless session):
 
 ```bash
 ./gradlew assembleDebug
@@ -61,6 +61,13 @@ deliberate trade for a home LAN. The full reasoning is in
 
 How the pieces fit, the files they keep and multi-phone setups are in
 [docs/DETAILS.md](docs/DETAILS.md).
+
+## Tests
+
+```bash
+./gradlew testDebugUnitTest                    # the app's listener, routing and decisions
+python3 -m unittest tools/tests/test_tools.py  # the shell tools, against a fake adb and phone
+```
 
 ## License
 

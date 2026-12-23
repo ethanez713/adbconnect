@@ -6,7 +6,7 @@
 # _adb-tls-connect._tcp, so retrying or waking from the PC never recovers it.
 # The ADB Connection Service app is a standing HTTP listener on the phone that
 # can flip Settings.Global.adb_wifi_enabled back on when nothing else can reach
-# it -- see ~/adbconnect.
+# it.
 #
 # Prints "<ip>:<port>" -- the endpoint to hand to `adb connect`.
 #
@@ -15,28 +15,16 @@
 #   adbwake <ip>         Try that IP first (a caller that already knows it)
 set -uo pipefail
 
-CONFIG="$HOME/.config/adbconnect"
-DEVICE_STATE="$HOME/.config/android-device"
-TOKEN_FILE="$HOME/.config/adbconnect-token"
-PORT=47821
-TIMEOUT=15
-PROBE_TIMEOUT="${ADBWAKE_PROBE_TIMEOUT:-3}"
-
-log() { printf '>> %s\n' "$*" >&2; }
-err() { printf '!! %s\n' "$*" >&2; }
-
-[ -f "$TOKEN_FILE" ] || { err "no $TOKEN_FILE (run tools/bootstrap.sh first)"; exit 1; }
-TOKEN="$(<"$TOKEN_FILE")"
-[ -n "$TOKEN" ] || { err "$TOKEN_FILE is empty"; exit 1; }
-
-# Phone discovery (port_open, remembered_ips, sweep_for_listener, ...) is shared with adbpush.
-# Resolve through the symlink bootstrap.sh installs so the lib is found from ~/.local/bin too.
-SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+LIB="$(dirname "$(readlink -f "$0")")/lib"
+# shellcheck source=lib/common.sh
+source "$LIB/common.sh"
 # shellcheck source=lib/locate.sh
-source "$SCRIPT_DIR/lib/locate.sh"
+source "$LIB/locate.sh"
 
-# Rewrites only IP=, so anything else bootstrap.sh may come to keep in here
-# survives. This is the only writer of the phone's IP.
+# The app answers within 13s even when Android is holding it up.
+TIMEOUT=15
+
+# Rewrites only IP=, so anything else kept in the file survives.
 remember_ip() {
   local ip="$1" tmp
   grep -qxF "IP=$ip" "$CONFIG" 2>/dev/null && return 0
@@ -47,83 +35,41 @@ remember_ip() {
   log "phone is at $ip now; updated $CONFIG"
 }
 
-# 1 = could not reach this host, try another. 2 = it answered and said no, which
-# is a real fault (revoked permission, wrong token) that another IP cannot fix.
 enable_at() {
-  local ip="$1" response http_code body
-  response="$(curl -sS --max-time "$TIMEOUT" -w '\n%{http_code}' \
-    "http://$ip:$PORT/enable?token=$TOKEN" 2>&1)" || {
+  local ip="$1" port
+  phone_request "$ip" /enable --max-time "$TIMEOUT" || {
     err "$ip: accepted the connection but sent no reply within ${TIMEOUT}s"
     return 1
   }
 
-  http_code="${response##*$'\n'}"
-  body="${response%$'\n'*}"
-
-  # Whatever it says next, the app answered from here — so the next run should
+  # Whatever it says next, the app answered from here, so the next run should
   # come straight back instead of sweeping every subnet to find it again.
-  case "$http_code" in 200|503) remember_ip "$ip" ;; esac
+  case "$HTTP_CODE" in 200|503) remember_ip "$ip" ;; esac
 
-  # The phone bounds its own handler and says so rather than leaving us hanging,
-  # so 503 is a diagnosis, not a transport failure.
-  if [ "$http_code" = "503" ]; then
-    if [ "$(jq -r '.awaitingConsent' <<<"$body" 2>/dev/null)" = "true" ]; then
-      err "$ip is waiting on the phone: tap Allow on \"Allow wireless debugging"
-      err "on this network?\". Android asks once per Wi-Fi network and nothing on"
-      err "the PC side can answer it."
-    else
-      err "$ip: debugging is on but the phone could not resolve its adb port in time"
-    fi
-    return 2
-  fi
-  if [ "$http_code" != "200" ]; then
-    err "HTTP $http_code from $ip: $body"; return 2
-  fi
-  if [ "$(jq -r '.ok // false' <<<"$body" 2>/dev/null)" != "true" ]; then
-    err "device at $ip rejected the request: $body"; return 2
-  fi
-  if [ "$(jq -r '.permissionGranted' <<<"$body")" != "true" ]; then
+  case "$HTTP_CODE" in
+    200) ;;
+    401) report_wrong_token "$ip"; return 1 ;;
+    503)
+      if [ "$(body_field awaitingConsent)" = "true" ]; then
+        err "$ip is waiting on the phone: tap Allow on \"Allow wireless debugging"
+        err "on this network?\". Android asks once per Wi-Fi network and nothing on"
+        err "the PC side can answer it."
+      else
+        err "$ip: debugging is on but the phone could not resolve its adb port in time"
+      fi
+      return 2 ;;
+    *) err "HTTP $HTTP_CODE from $ip: $BODY"; return 2 ;;
+  esac
+
+  if [ "$(body_field permissionGranted)" != "true" ]; then
     err "WRITE_SECURE_SETTINGS not granted on device; re-run tools/bootstrap.sh"; return 2
   fi
-  local port; port="$(jq -r '.port' <<<"$body")"
-  if [ "$port" = "null" ] || [ -z "$port" ]; then
-    err "wireless debugging enabled but no port resolved yet: $body"; return 2
+  port="$(body_field port)"
+  if [ -z "$port" ]; then
+    err "wireless debugging enabled but no port resolved yet: $BODY"; return 2
   fi
-  printf '%s\n' "$port"
+  printf '%s:%s\n' "$ip" "$port"
 }
 
-# The config IP is the last address that worked, so it is worth trying first and
-# worth nothing on a network the phone has never been on. Both are true at once,
-# which is why it is a hint here rather than the answer.
-tried=""
-try_ips() {
-  local ip port rc
-  for ip in "$@"; do
-    [ -n "$ip" ] || continue
-    case " $tried " in *" $ip "*) continue ;; esac
-    tried="$tried $ip"
-    port_open "$ip" || continue
-    port="$(enable_at "$ip")"; rc=$?
-    [ "$rc" -eq 2 ] && exit 1
-    if [ "$rc" -eq 0 ]; then
-      remember_ip "$ip"
-      printf '%s:%s\n' "$ip" "$port"
-      return 0
-    fi
-  done
-  return 1
-}
-
-hint="${1:-}"
-
-# Direct hits first — every remembered address, across all subnets, is a cheaper
-# bet than a 254-host sweep and catches the phone the instant it is back at one.
-try_ips "$hint" $(remembered_ips) && exit 0
-try_ips $(sweep_for_listener) && exit 0
-
-swept="$(sweep_prefixes | sed 's#$#.0/24#' | paste -sd' ' -)"
-err "no ADB Connection Service answering on port $PORT on any subnet I know to"
-err "try (swept: ${swept:-none}). If the phone is awake with the app running, it"
-err "is likely on a subnet this laptop cannot route to — a guest/AP-isolated"
-err "split. Put both on one subnet (phone hotspot, USB, or a Tailscale tailnet)."
-exit 1
+require_token_and_tools
+with_phone enable_at "${1:-}"

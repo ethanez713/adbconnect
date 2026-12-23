@@ -1,39 +1,31 @@
 #!/usr/bin/env bash
-# aconnect — wireless-ADB attach for "my phone", with no ports to paste.
-#
-# /usr/bin/adb (v28) cannot `adb pair` ("unknown command pair"); only the SDK
-# adb (v37) can, so this always uses the SDK one.
+# aconnect — wireless-ADB attach for an Android phone, with no ports to paste.
 #
 # Android randomises the wireless-debugging connect port every session, so a
-# remembered endpoint goes stale on every reboot or Wi-Fi change. Two mechanisms
-# recover it without asking:
+# remembered endpoint goes stale on every reboot or Wi-Fi change. Three
+# mechanisms recover it without asking:
 #
-#   mDNS discovery — requires WSL networkingMode=mirrored in %UserProfile%\
-#   .wslconfig. Under WSL's default NAT the phone's multicast never reaches this
-#   VM and `adb mdns services` returns an empty list with no error, which looks
-#   exactly like "no phone on the network".
+#   mDNS discovery — under WSL this requires networkingMode=mirrored in
+#   %UserProfile%\.wslconfig. Under WSL's default NAT the phone's multicast never
+#   reaches this VM and `adb mdns services` returns an empty list with no error,
+#   which looks exactly like "no phone on the network".
+#
+#   adbwake — when Android has switched wireless debugging off (which it does on
+#   a Wi-Fi change, the same event that invalidates everything remembered) there
+#   is nothing listening to find. The ADB Connection Service app answers on a
+#   fixed port whatever the network, so it is both the way back in and the only
+#   way to locate the phone at all.
 #
 #   Rotated-port scan — when a remembered IP is still reachable but its saved
 #   port is closed, the phone has almost always just rotated its connect port
-#   rather than left the network. The IP is known; only the port is lost. mDNS is
-#   meant to recover that port and often can't (above), so scan the ephemeral
-#   range on that one host and let adb's TLS handshake reject any open port that
-#   is not an adb endpoint. This is the "known IP, unknown port" case, which is
-#   the common one whenever mDNS is dark — not the debugging-off case.
+#   rather than left the network. When mDNS is dark, scan the ephemeral range on
+#   that one host and let adb's TLS handshake reject any open port that is not an
+#   adb endpoint.
 #
-#   Pinning to 5555 — after the first attach, `adb tcpip 5555` restarts adbd on
-#   the fixed legacy port, so subsequent attaches need no discovery at all. This
-#   survives until the phone reboots. Still RSA-authenticated, but not TLS; set
-#   ACONNECT_NO_PIN=1 to keep the TLS endpoint instead.
-#
-#   adbwake — when neither works there is nothing listening to find, because
-#   Android has switched wireless debugging off (which it does on a Wi-Fi
-#   change, the same event that invalidates everything remembered above). The
-#   ADB Connection Service app answers on a fixed port whatever the network, so
-#   it is both the way back in and the only way to locate the phone at all.
+# ACONNECT_PIN=1 adds a fourth, for networks that block multicast; see pin().
 #
 # Usage:
-#   aconnect                              Attach: reuse → saved → mDNS → wake
+#   aconnect                              Attach: reuse → saved → mDNS → wake → scan
 #   aconnect <ip:port>                    Attach to an explicit endpoint
 #   aconnect pair <ip:pairport> <code>    Pair, then auto-find the connect port
 #   aconnect pair <ip:pairport> <code> <ip:connectport>
@@ -56,9 +48,11 @@
 # everything. Without the file nothing is ranked or reserved.
 set -uo pipefail
 
-ADB="$HOME/Android/Sdk/platform-tools/adb"
-[ -x "$ADB" ] || ADB="$(command -v adb)"
-[ -n "$ADB" ] || { echo "!! no adb on PATH" >&2; exit 1; }
+# shellcheck source=lib/common.sh
+source "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+
+ADB="$(find_adb)"
+[ -n "$ADB" ] || { err "no adb on PATH"; exit 1; }
 
 STATE="$HOME/.config/android-device"
 DEVICES="$HOME/.config/adbconnect-devices"
@@ -66,14 +60,13 @@ PINS="${ACONNECT_PINS:-$HOME/.config/adbconnect-pins}"
 PIN_PORT=5555
 mkdir -p "$(dirname "$STATE")"
 
-# Progress goes to stderr so functions can return endpoints on stdout.
-log() { printf '>> %s\n' "$*" >&2; }
-err() { printf '!! %s\n' "$*" >&2; }
+PROBE_TIMEOUT="${ACONNECT_PROBE_TIMEOUT:-1.5}"
 
 registry() { grep -vE '^[[:space:]]*(#|$)' "$DEVICES" 2>/dev/null; }
 default_name() { registry | awk 'NR==1 {print $1}'; }
 default_serialno() { registry | awk 'NR==1 {print $2}'; }
 registered_serialno() { registry | awk -v n="$1" '$1==n {print $2}'; }
+is_registered() { registry | awk -v s="$1" '$2==s {f=1} END {exit !f}'; }
 allowlist() {
   registry | awk -v n="$1" '$1==n {for (i=3; i<=NF; i++) printf "%s%s", $i, (i<NF ? " " : "")}'
 }
@@ -137,10 +130,10 @@ save() {
 # laptop is a weaker bet, so it goes last — but a network that splits the phone
 # and PC across two subnets (a mesh, or a router handing out .0.x and .1.x that
 # still routes between them) puts the phone at exactly such an address, and
-# dropping it outright is what makes the log read "the phone is not on this
-# network" when it never got tried. try_connect probes an ip:port cheaply (a
-# 1.5s port_open) before dialling, so a genuinely unroutable one costs 1.5s, not
-# the 2-min adb-connect hang the old filter existed to avoid. Service names carry
+# dropping it would report the phone as off the network without ever trying it.
+# try_connect probes an ip:port cheaply (a
+# 1.5s connect) before dialling, so a genuinely unroutable one costs 1.5s, not
+# a 2-minute adb-connect hang. Service names carry
 # no address, so they stay in original (most-recent-first) order.
 candidates() {
   local prefix ep deferred=""
@@ -165,10 +158,8 @@ attached_endpoint() {
                             $1 ~ /_adb-tls-connect\._tcp$/) {print $1; exit}'
 }
 
-port_open() {
-  local hp="$1"
-  timeout "${ACONNECT_PROBE_TIMEOUT:-1.5}" \
-    bash -c "exec 3<>/dev/tcp/${hp%%:*}/${hp##*:}" 2>/dev/null
+endpoint_open() {
+  tcp_open "${1%%:*}" "${1##*:}" "$PROBE_TIMEOUT"
 }
 
 # A closed port on a live host RSTs at once; an absent or AP-isolated host makes
@@ -176,8 +167,7 @@ port_open() {
 # the host is there — which is exactly the go/no-go a port scan needs, since
 # scanning a host that only times out would burn one full timeout per port.
 host_reachable() {
-  timeout "${ACONNECT_PROBE_TIMEOUT:-1.5}" \
-    bash -c "exec 3<>/dev/tcp/${1}/${2}" 2>/dev/null
+  tcp_open "$1" "$2" "$PROBE_TIMEOUT"
   [ "$?" -ne 124 ]
 }
 
@@ -185,12 +175,10 @@ host_reachable() {
 # blocks for the full TCP SYN timeout (~2 min), which stalls the whole ladder
 # whenever the saved endpoint is from a different network.
 #
-# Only an ip:port can be probed. An mDNS service name has no colon in it, so
-# both halves of the split come back as the whole string and the probe fails
-# on every service name — which silently broke the saved-endpoint path
-# entirely, since that is exactly the form attach() saves.
+# Only an ip:port can be probed. An mDNS service name has no address in it, and
+# that is exactly the form attach() saves.
 try_connect() {
-  if [ "$1" != "${1#*:}" ] && ! port_open "$1"; then
+  if [ "$1" != "${1#*:}" ] && ! endpoint_open "$1"; then
     log "$1 not listening"; return 1
   fi
   timeout 15 "$ADB" connect "$1" 2>&1 | grep -qiE '^(connected|already connected) to'
@@ -201,8 +189,7 @@ try_connect() {
 connect_default() {
   try_connect "$1" || return 1
   [ -n "$(default_serialno)" ] || return 0
-  local n
-  for n in 1 2 3; do
+  for _ in 1 2 3; do
     [ -n "$(attached_endpoint)" ] && return 0
     sleep 1
   done
@@ -237,17 +224,6 @@ serial_ip() {
   esac
 }
 
-# Keyed off the default-route interface: WSL also carries a scope-global
-# 10.255.255.254/32 alias on lo, which otherwise wins and yields a dead subnet.
-lan_prefix() {
-  local dev
-  dev="$(ip -4 route show default 2>/dev/null \
-         | awk '{for (i=1; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}')"
-  ip -4 -o addr show ${dev:+dev "$dev"} scope global 2>/dev/null \
-    | awk '$2!="lo" && $4 !~ /\/3[12]$/ {print $4; exit}' \
-    | cut -d/ -f1 | sed 's/\.[0-9]*$//'
-}
-
 # Reachable only via `aconnect scan`, never the automatic ladder: it can find
 # only a phone that `adb tcpip 5555` has pinned, and a pinned phone is already
 # the case the saved endpoints handle without any scanning. Wireless debugging
@@ -257,23 +233,9 @@ sweep() {
   local prefix; prefix="$(lan_prefix)"
   [ -n "$prefix" ] || { err "could not determine a LAN subnet to sweep"; return 1; }
   log "sweeping ${prefix}.0/24 for port $PIN_PORT"
-  local hits; hits="$(mktemp)"
-  local i batch=0
-  # A sub-second probe misses the phone: Wi-Fi power-save delays its first
-  # SYN-ACK well past what a mains-powered host needs, so the sweep drops the
-  # one device it exists to find. The subnet is probed in parallel, so this is
-  # the wall time of the whole sweep, not a per-host cost.
-  for i in $(seq 1 254); do
-    ( timeout "${ACONNECT_SWEEP_TIMEOUT:-3}" bash -c "exec 3<>/dev/tcp/${prefix}.${i}/${PIN_PORT}" 2>/dev/null \
-        && printf '%s:%s\n' "${prefix}.${i}" "$PIN_PORT" >> "$hits" ) &
-    batch=$(( batch + 1 ))
-    [ "$batch" -ge 128 ] && { wait; batch=0; }
-  done
-  wait
-  local found; found="$(head -1 "$hits" 2>/dev/null)"
-  rm -f "$hits"
+  local found; found="$(sweep_subnet "$prefix" "$PIN_PORT" "${ACONNECT_SWEEP_TIMEOUT:-3}" | head -1)"
   [ -n "$found" ] || return 1
-  printf '%s\n' "$found"
+  printf '%s:%s\n' "$found" "$PIN_PORT"
 }
 
 # Off by default: with mDNS working, discovery already handles the randomised
@@ -295,8 +257,7 @@ pin() {
     err "device refused tcpip $PIN_PORT; keeping $ep"
     printf '%s\n' "$ep"; return 0
   fi
-  local n
-  for n in 1 2 3; do
+  for _ in 1 2 3; do
     sleep 2
     if try_connect "${ip}:${PIN_PORT}"; then printf '%s\n' "${ip}:${PIN_PORT}"; return 0; fi
   done
@@ -398,7 +359,7 @@ scan_ports() {
   local ip="$1" lo="${ACONNECT_PORTSCAN_LO:-32768}" hi="${ACONNECT_PORTSCAN_HI:-60999}"
   python3 - "$ip" "$lo" "$hi" "${ACONNECT_PORTSCAN_TIMEOUT:-1.0}" "${ACONNECT_PORTSCAN_BUDGET:-8}" <<'PY'
 import sys, socket
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
 ip, lo, hi, t, budget = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
 def probe(p):
     with socket.socket() as s:
@@ -422,16 +383,8 @@ with ThreadPoolExecutor(max_workers=512) as ex:
 PY
 }
 
-# The dotted-quad IPs aconnect remembers, newest first, deduped. Service names
-# (no colon, no address) drop out.
-known_ips() {
-  sed -n 's/:.*//p' "$STATE" 2>/dev/null \
-    | grep -E '^[0-9]+(\.[0-9]+){3}$' | awk 'NF && !seen[$0]++'
-}
-
-# The rung the reported incident had no equivalent of: a remembered IP that is
-# still up but whose saved port is closed is a phone that rotated its port, not
-# one that left. Runs after wake() so the debugging-off case (which wake fixes on
+# A remembered IP that is still up but whose saved port is closed is a phone that
+# rotated its port, not one that left. Runs after wake() so the debugging-off case (which wake fixes on
 # the fixed app port) never triggers a scan, and gated on host_reachable so a
 # sleeping or unroutable host is skipped cheaply instead of scanned to death.
 scan_known_hosts() {
@@ -448,7 +401,7 @@ scan_known_hosts() {
         log "recovered rotated port at ${ip}:${port}"; land "${ip}:${port}"; return 0
       fi
     done < <(scan_ports "$ip")
-  done < <(known_ips)
+  done < <(endpoint_ips 2>/dev/null < "$STATE")
   return 1
 }
 
@@ -493,8 +446,8 @@ serial_for() {
     [ -n "$t" ] && { printf '%s\n' "$t"; return 0; }
   done <<<"$(registry)"
   while read -r t; do
-    [ -n "$t" ] || continue
-    registry | awk -v s="$(transport_serialno "$t")" '$2==s {f=1} END {exit !f}' && continue
+    case "$t" in ''|emulator-*) continue ;; esac
+    is_registered "$(transport_serialno "$t")" && continue
     printf '%s\n' "$t"; return 0
   done < <(attached_transports)
   err "default phone $(default_name) is not attached; run: aconnect"
@@ -530,10 +483,14 @@ unlock_device() {
   "$ADB" -s "$ep" shell input keyevent KEYCODE_WAKEUP </dev/null
   sleep 0.5
   keyguard_showing "$ep" || { log "$name is already unlocked"; return 0; }
-  read -r w h < <("$ADB" -s "$ep" shell wm size </dev/null | awk -F'[ x]' '/size/ {print $(NF-1), $NF}' | tr -d '\r')
+  # A phone running below its panel's resolution prints an override line after the physical one,
+  # and input coordinates are in the override's.
+  read -r w h < <("$ADB" -s "$ep" shell wm size </dev/null | tr -d '\r' \
+    | awk -F'[ x]' '/size/ {w=$(NF-1); h=$NF} END {print w, h}')
   "$ADB" -s "$ep" shell input swipe $((w / 2)) $((h * 4 / 5)) $((w / 2)) $((h / 4)) 250 </dev/null
   sleep 0.8
-  "$ADB" -s "$ep" shell input text "$pin" </dev/null
+  # On stdin, because a command line is visible to every process on the machine.
+  printf 'input text %s\n' "$pin" | "$ADB" -s "$ep" shell
   "$ADB" -s "$ep" shell input keyevent KEYCODE_ENTER </dev/null
   sleep 1.5
   # One submission only: repeated wrong PINs start the lock screen's lockout timer.
@@ -553,7 +510,7 @@ devices_report() {
   while read -r t; do
     [ -n "$t" ] || continue
     serial="$(transport_serialno "$t")"
-    registry | awk -v s="$serial" '$2==s {f=1} END {exit !f}' && continue
+    is_registered "$serial" && continue
     printf '%-8s %-13s %-8s %-22s %s\n' '-' "$serial" allowed any "$t"
   done < <(attached_transports)
 }
@@ -564,7 +521,8 @@ case "${1:-}" in
     log "adb pair $2"
     "$ADB" pair "$2" "$3" || exit 1
     if [ $# -ge 4 ]; then
-      try_connect "$4" && land "$4"
+      try_connect "$4" || { err "paired, but connect to $4 failed"; exit 1; }
+      land "$4"
     else
       log "finding the connect port via mDNS"
       ep="$(discover)"
@@ -578,8 +536,10 @@ case "${1:-}" in
     fi
     ;;
   scan)
-    ep="$(sweep)" && [ -n "$ep" ] && try_connect "$ep" && save "$ep" \
-      || { err "no device answering on port $PIN_PORT"; exit 1; }
+    if ! ep="$(sweep)" || ! try_connect "$ep"; then
+      err "no device answering on port $PIN_PORT"; exit 1
+    fi
+    save "$ep"
     ;;
   devices)
     devices_report
@@ -609,9 +569,9 @@ case "${1:-}" in
     exit "$rc"
     ;;
   status)
-    log "known endpoints: $(candidates | paste -sd' ' || echo none)"
+    log "known endpoints: $(candidates | paste -sd' ')"
     log "mDNS services:"
-    timeout 12 "$ADB" mdns services 2>&1 >&2
+    timeout 12 "$ADB" mdns services >&2
     ;;
   "")
     attach_persistent || { err "could not attach. I tried every saved endpoint, mDNS, waking the phone"
@@ -627,7 +587,8 @@ case "${1:-}" in
     [ -n "$ep" ] && ping_awake "$ep"
     ;;
   *)
-    try_connect "$1" && land "$1" || { err "connect to $1 failed"; exit 1; }
+    try_connect "$1" || { err "connect to $1 failed"; exit 1; }
+    land "$1"
     ;;
 esac
 
