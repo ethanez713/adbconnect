@@ -7,7 +7,8 @@ import android.util.Log
 import com.ezhou.adbconnect.MetricEvent
 import com.ezhou.adbconnect.Metrics
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.BlockingQueue
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlinx.coroutines.Dispatchers
@@ -16,78 +17,103 @@ import kotlinx.coroutines.withContext
 private const val TAG = "AdbPortFinder"
 private const val SERVICE_TYPE = "_adb-tls-connect._tcp"
 private const val NO_PORT = -1
+private const val RESOLVE_TIMEOUT_MS = 3_000L
+private const val RETRY_DELAY_MS = 500L
 
 /**
- * adbd does not start advertising the instant `adb_wifi_enabled` flips -- there is a real gap
- * while it spins its TLS listener up. A single NsdManager read taken right after enabling
- * reliably finds nothing, so this keeps discovery running for the whole timeout instead of
- * sampling once, and returns null only once nothing showed up in that window.
+ * The port this phone's own adbd is listening on, or null if none turned up within [timeoutMs].
  *
- * Discovery runs on a thread the caller is willing to abandon. `discoverServices` is a binder
- * call into the system's NSD daemon and is not guaranteed to return; wrapping it in
- * `withTimeoutOrNull` bought nothing, because cancelling a coroutine cannot unblock a thread
- * stuck below it -- only declining to wait for that thread can.
+ * adbd takes up to several seconds to start advertising after `adb_wifi_enabled` flips, so discovery
+ * runs for the whole window instead of sampling once. The default window sits just inside the
+ * service's per-request response budget.
  *
- * The default window is sized to sit just inside the service's per-request response budget: adbd
- * can take several seconds to start advertising after a fresh flip, so a shorter window returns
- * null on a phone that would have resolved given another second or two.
+ * Discovery runs on a thread the caller is willing to abandon: `discoverServices` is a binder call
+ * that is not guaranteed to return, and cancelling a coroutine cannot unblock a thread stuck in one.
  */
 suspend fun findAdbTlsConnectPort(context: Context, timeoutMs: Long = 11_000): Int? {
     val nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return null
-    val found = ArrayBlockingQueue<Int>(1)
+    val answer = ArrayBlockingQueue<Int>(1)
 
     thread(name = "adb-port-finder", isDaemon = true) {
-        val settled = CountDownLatch(1)
-        lateinit var discoveryListener: NsdManager.DiscoveryListener
+        val advertised = LinkedBlockingQueue<NsdServiceInfo>()
+        val listener = discoveryListener(advertised, onStartFailed = { answer.offer(NO_PORT) })
+        try {
+            nsdManager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            val port = firstPortOnThisDevice(
+                advertised,
+                timeoutMs,
+                resolve = { nsdManager.resolvePort(context, it) },
+                isOnThisDevice = ::isListeningOnThisDevice,
+            )
+            answer.offer(port ?: NO_PORT)
+        } catch (e: Exception) {
+            Log.w(TAG, "discovery failed", e)
+            answer.offer(NO_PORT)
+        } finally {
+            runCatching { nsdManager.stopServiceDiscovery(listener) }
+        }
+    }
 
-        fun finish(port: Int) {
-            found.offer(port)
-            settled.countDown()
+    val port = withContext(Dispatchers.IO) { answer.poll(timeoutMs, TimeUnit.MILLISECONDS) }
+    return port?.takeIf { it != NO_PORT }
+}
+
+/**
+ * Every phone on the LAN with wireless debugging on advertises the same service type, so an advert
+ * counts only once its port is confirmed open here. One that fails stays in rotation, because this
+ * phone's own can be seen a moment before it resolves.
+ */
+internal fun <T> firstPortOnThisDevice(
+    advertised: BlockingQueue<T>,
+    timeoutMs: Long,
+    retryDelayMs: Long = RETRY_DELAY_MS,
+    resolve: (T) -> Int?,
+    isOnThisDevice: (Int) -> Boolean,
+): Int? {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    while (true) {
+        val candidate = advertised.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) ?: return null
+        val port = resolve(candidate)
+        if (port != null && isOnThisDevice(port)) return port
+        if (System.nanoTime() >= deadline) return null
+        if (advertised.isEmpty()) Thread.sleep(retryDelayMs)
+        advertised.add(candidate)
+    }
+}
+
+private fun discoveryListener(advertised: BlockingQueue<NsdServiceInfo>, onStartFailed: () -> Unit) =
+    object : NsdManager.DiscoveryListener {
+        override fun onServiceFound(service: NsdServiceInfo) {
+            if (service.serviceType.trimEnd('.').endsWith(SERVICE_TYPE)) advertised.add(service)
         }
 
-        val resolveListener = object : NsdManager.ResolveListener {
+        override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+            Log.w(TAG, "discovery start failed: $errorCode")
+            onStartFailed()
+        }
+
+        override fun onDiscoveryStarted(serviceType: String) {}
+        override fun onServiceLost(service: NsdServiceInfo) {}
+        override fun onDiscoveryStopped(serviceType: String) {}
+        override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+    }
+
+private fun NsdManager.resolvePort(context: Context, service: NsdServiceInfo): Int? {
+    val answer = ArrayBlockingQueue<Int>(1)
+    @Suppress("DEPRECATION")
+    resolveService(
+        service,
+        object : NsdManager.ResolveListener {
             override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 Log.w(TAG, "resolve failed for ${serviceInfo.serviceName}: $errorCode")
                 Metrics.record(context, MetricEvent.ENABLE_RESOLVE_FAILED)
+                answer.offer(NO_PORT)
             }
 
             override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                finish(serviceInfo.port)
+                answer.offer(serviceInfo.port)
             }
-        }
-
-        discoveryListener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(serviceType: String) {}
-
-            override fun onServiceFound(service: NsdServiceInfo) {
-                if (!service.serviceType.trimEnd('.').endsWith(SERVICE_TYPE)) return
-                runCatching { nsdManager.resolveService(service, resolveListener) }
-            }
-
-            override fun onServiceLost(service: NsdServiceInfo) {}
-
-            override fun onDiscoveryStopped(serviceType: String) {}
-
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                Log.w(TAG, "discovery start failed: $errorCode")
-                finish(NO_PORT)
-            }
-
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
-        }
-
-        runCatching {
-            nsdManager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
-        }.onFailure {
-            Log.w(TAG, "discoverServices threw", it)
-            finish(NO_PORT)
-            return@thread
-        }
-
-        settled.await(timeoutMs, TimeUnit.MILLISECONDS)
-        runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
-    }
-
-    val port = withContext(Dispatchers.IO) { found.poll(timeoutMs, TimeUnit.MILLISECONDS) }
-    return port?.takeIf { it != NO_PORT }
+        },
+    )
+    return answer.poll(RESOLVE_TIMEOUT_MS, TimeUnit.MILLISECONDS)?.takeIf { it != NO_PORT }
 }
