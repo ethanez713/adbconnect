@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.content.pm.Signature
@@ -61,12 +62,7 @@ fun verifyOwnSigner(context: Context, apk: File): StageOutcome {
     if (pushed.isEmpty() || own.isEmpty() || pushed.intersect(own).isEmpty()) {
         return StageOutcome.Rejected("APK is not signed by this app's key")
     }
-    val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        archive.longVersionCode
-    } else {
-        @Suppress("DEPRECATION") archive.versionCode.toLong()
-    }
-    return StageOutcome.Ok(versionCode, archive.versionName)
+    return StageOutcome.Ok(archive.longVersionCode, archive.versionName)
 }
 
 /**
@@ -93,7 +89,7 @@ fun stageAndPrompt(context: Context, apk: File): StageOutcome {
  * the in-app button routes it to a receiver it owns so it can launch the confirm screen directly,
  * which a foreground activity may do and a background receiver may not.
  */
-fun commitStagedUpdate(context: Context, statusSender: android.content.IntentSender) {
+fun commitStagedUpdate(context: Context, statusSender: IntentSender) {
     val apk = pendingUpdateFile(context)
     val installer = context.packageManager.packageInstaller
     val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
@@ -108,38 +104,38 @@ fun commitStagedUpdate(context: Context, statusSender: android.content.IntentSen
     }
 }
 
-private fun resultSender(context: Context): PendingIntent {
-    // Explicit component, not an implicit broadcast: background-launched implicit broadcasts do not
-    // reach a manifest receiver on modern Android, and this commit often runs from the socket thread.
-    val intent = Intent(context, InstallResultReceiver::class.java)
+// Explicit component, not an implicit broadcast: background-launched implicit broadcasts do not
+// reach a manifest receiver on modern Android, and this commit often runs from the socket thread.
+private fun resultSender(context: Context): PendingIntent =
+    installStatusIntent(context, Intent(context, InstallResultReceiver::class.java))
+
+fun installStatusIntent(context: Context, target: Intent): PendingIntent {
     var flags = PendingIntent.FLAG_UPDATE_CURRENT
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         // The system writes the status extras into this intent, so it must be mutable.
         flags = flags or PendingIntent.FLAG_MUTABLE
     }
-    return PendingIntent.getBroadcast(context, 0, intent, flags)
+    return PendingIntent.getBroadcast(context, 0, target, flags)
 }
 
 /**
  * The install-confirm screen [EXTRA_INTENT] is an Activity start, and a background context (the
  * receiver that gets it) is barred from launching an activity directly. Wrapping it in a
- * notification hands the launch to the user's tap, which is allowed -- and is the "queue" the PC
- * asked for: the phone sits one tap from the update.
+ * notification hands the launch to the user's tap, which is allowed.
  */
 fun postInstallPrompt(context: Context, confirm: Intent) {
     val manager = context.getSystemService(NotificationManager::class.java)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        val channel = NotificationChannel(
+    manager.createNotificationChannel(
+        NotificationChannel(
             UPDATE_CHANNEL_ID,
             context.getString(R.string.update_channel_name),
             NotificationManager.IMPORTANCE_HIGH,
-        )
-        manager.createNotificationChannel(channel)
-    }
+        ),
+    )
     confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    var flags = PendingIntent.FLAG_UPDATE_CURRENT
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags = flags or PendingIntent.FLAG_IMMUTABLE
-    val tap = PendingIntent.getActivity(context, 0, confirm, flags)
+    val tap = PendingIntent.getActivity(
+        context, 0, confirm, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
     val notification = NotificationCompat.Builder(context, UPDATE_CHANNEL_ID)
         .setContentTitle(context.getString(R.string.update_ready_title))
         .setContentText(context.getString(R.string.update_ready_text))

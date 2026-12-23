@@ -70,16 +70,15 @@ object NetworkGate {
         store.edit().putStringSet(KEY_ALLOWED, HashSet(current).apply { remove(name) }).apply()
     }
 
-    fun canReadSsid(context: Context): Boolean {
-        val fine = ContextCompat.checkSelfPermission(
-            context, Manifest.permission.ACCESS_FINE_LOCATION,
-        ) == PackageManager.PERMISSION_GRANTED
-        val background = ContextCompat.checkSelfPermission(
-            context, Manifest.permission.ACCESS_BACKGROUND_LOCATION,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!fine || !background) return false
-        return context.getSystemService(LocationManager::class.java).isLocationEnabled
-    }
+    fun hasLocationPermission(context: Context): Boolean =
+        listOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_BACKGROUND_LOCATION,
+        ).all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
+
+    fun canReadSsid(context: Context): Boolean =
+        hasLocationPermission(context) &&
+            context.getSystemService(LocationManager::class.java).isLocationEnabled
 
     fun currentSsid(context: Context): String? {
         val app = context.applicationContext
@@ -148,7 +147,7 @@ object NetworkGate {
         store.edit().putStringSet(KEY_ALLOWED, hashSetOf(ssid)).apply()
     }
 
-    private fun isOnWifi(context: Context): Boolean {
+    fun isOnWifi(context: Context): Boolean {
         val cm = context.getSystemService(ConnectivityManager::class.java)
         val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
