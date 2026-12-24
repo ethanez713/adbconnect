@@ -31,6 +31,9 @@ Deliberate choices, not accidents:
   only way in. `BootReceiver` is exported because it must be, and `BOOT_COMPLETED` is a
   protected broadcast only the system can send.
 - **`allowBackup="false"`**, so the token cannot be lifted out with `adb backup`.
+- **The app's screen hides the token until it is tapped**, and hides it again on leaving, so a
+  screenshot or a glance does not give it away. Copying works while it is hidden, and the clip is
+  marked sensitive so that Android's clipboard preview does not show it.
 - **No request can crash the listener.** It is the only thing reachable when the phone is
   otherwise unreachable, so an uncaught throw on a connection thread — which on Android kills
   the whole process — must never be possible. Concurrent connections are capped and a request has

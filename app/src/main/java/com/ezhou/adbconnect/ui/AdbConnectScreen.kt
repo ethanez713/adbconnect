@@ -187,8 +187,7 @@ fun AdbConnectScreen(onInstallUpdate: () -> Unit) {
             SelectableMono(GRANT_COMMAND)
         }
 
-        Text("Auth token (read by the LAN script, never type this by hand)", style = MaterialTheme.typography.labelLarge)
-        SelectableMono(state.token)
+        TokenSection(state.token)
 
         Button(
             onClick = {
