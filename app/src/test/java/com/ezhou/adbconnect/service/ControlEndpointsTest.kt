@@ -4,8 +4,10 @@ import java.io.ByteArrayInputStream
 import java.io.IOException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -23,6 +25,17 @@ class ControlEndpointsTest {
     @Test
     fun workThatFailsIsReportedAsAFailureNotAStall() {
         assertThrows(IllegalStateException::class.java) { answerWithin(2_000) { error("boom") } }
+    }
+
+    @Test
+    fun aSecondEnableWaitsForTheFirstInsteadOfBlamingConsent() {
+        val busyUntil = System.nanoTime() + 300_000_000
+        assertTrue(awaitEnable(inFlight = { System.nanoTime() < busyUntil }, enabled = { true }, graceMs = 50))
+    }
+
+    @Test
+    fun aSecondEnableGivesUpWhileTheFirstAwaitsConsent() {
+        assertFalse(awaitEnable(inFlight = { true }, enabled = { false }, graceMs = 50))
     }
 
     @Test

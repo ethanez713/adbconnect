@@ -29,6 +29,9 @@ import org.json.JSONObject
  * full-length lookup still gets its answer out. */
 private const val RESPONSE_BUDGET_MS = 13_000L
 
+/** Long enough for a write that needs no consent to land. */
+private const val CONSENT_GRACE_MS = 2_000L
+
 private val enableInFlight = AtomicBoolean(false)
 private val installInFlight = AtomicBoolean(false)
 
@@ -56,7 +59,7 @@ private fun enable(context: Context): HttpResponse {
     // A write parked on the consent dialog stays parked until it is tapped, so a caller that retries
     // would only stack up threads waiting on the same tap and pay the full budget each time to learn
     // nothing new.
-    if (!enableInFlight.compareAndSet(false, true)) return debuggingResponse(context, null)
+    if (!enableInFlight.compareAndSet(false, true)) return joinEnable(context)
     val status = answerWithin(RESPONSE_BUDGET_MS) {
         try {
             runBlocking { WirelessDebugging.enable(context) }
@@ -65,6 +68,29 @@ private fun enable(context: Context): HttpResponse {
         }
     }
     return debuggingResponse(context, status)
+}
+
+private fun joinEnable(context: Context): HttpResponse {
+    val status = answerWithin(RESPONSE_BUDGET_MS) {
+        val finished = awaitEnable(
+            inFlight = enableInFlight::get,
+            enabled = { WirelessDebugging.statusWithoutPort(context).enabled },
+            graceMs = CONSENT_GRACE_MS,
+        )
+        if (finished) runBlocking { WirelessDebugging.status(context) } else null
+    }
+    return debuggingResponse(context, status)
+}
+
+/** False when the write already running is parked on the consent dialog. */
+internal fun awaitEnable(inFlight: () -> Boolean, enabled: () -> Boolean, graceMs: Long): Boolean {
+    val started = System.nanoTime()
+    while (inFlight()) {
+        val waitedMs = (System.nanoTime() - started) / 1_000_000
+        if (waitedMs >= graceMs && !enabled()) return false
+        Thread.sleep(50)
+    }
+    return true
 }
 
 private fun debuggingResponse(context: Context, status: DebuggingStatus?): HttpResponse {
@@ -162,8 +188,8 @@ internal fun copyExactly(input: InputStream, dest: File, length: Long) {
  * system services and neither is guaranteed to come back, so [work] runs on a thread this one is
  * willing to abandon: a caller that gets no answer cannot tell a wedged phone from an absent one.
  */
-internal fun <T : Any> answerWithin(budgetMs: Long, work: () -> T): T? {
-    val answer = ArrayBlockingQueue<Result<T>>(1)
+internal fun <T : Any> answerWithin(budgetMs: Long, work: () -> T?): T? {
+    val answer = ArrayBlockingQueue<Result<T?>>(1)
     thread(name = "adbconnect-work", isDaemon = true) { answer.offer(runCatching(work)) }
     return answer.poll(budgetMs, TimeUnit.MILLISECONDS)?.getOrThrow()
 }
