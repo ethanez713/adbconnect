@@ -1,14 +1,17 @@
 # Security
 
 The listener is one TCP port on the LAN with three endpoints, all requiring a 128-bit
-`SecureRandom` token generated on the device and readable only by the app.
+`SecureRandom` token generated on the device. Other apps cannot read it; an authorised adb peer
+can, because the setup installs a debug build.
 
 The reason the blast radius is small is that **enabling wireless debugging is not the same
 as authorising anyone to use it**. An adb peer still has to pair first — a separate port and
 a six-digit code shown on the phone's screen — so a stolen token buys an attacker the
 ability to turn on a setting you can see and switch off, plus the device model and port
 number. It does not buy a connection. And adb access is not root: `adbd` runs as `shell` on
-production builds, which cannot read other apps' data or touch the system partition.
+production builds, which cannot touch the system partition or read the private data of release
+builds. It can read a debug build's data through `run-as`, so a PC paired with the phone should be
+trusted with every debug app on it.
 
 Deliberate choices, not accidents:
 

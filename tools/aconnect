@@ -35,9 +35,9 @@
 #   aconnect devices                      List registered phones and who may use them
 #   aconnect unlock [name]                Wake the phone and enter its lock-screen PIN
 #
-# PINs live outside the repo in `$ACONNECT_PINS` (default
-# ~/.config/adbconnect-pins, mode 0600), one `<name> <pin>` line per
-# phone. `unlock` never prints the PIN, so callers can use it without the PIN
+# PINs live outside the repo, one `<name> <pin>` line per phone, in a mode-0600 file:
+# `$ACONNECT_PINS`, else the `PINS=` line of ~/.config/adbconnect, else
+# ~/.config/adbconnect-pins. `unlock` never prints the PIN, so callers can use it without the PIN
 # ever reaching their own logs or transcripts.
 #
 # Several phones can be attached at once, so `~/.config/adbconnect-devices` ranks
@@ -56,7 +56,8 @@ ADB="$(find_adb)"
 
 STATE="$HOME/.config/android-device"
 DEVICES="$HOME/.config/adbconnect-devices"
-PINS="${ACONNECT_PINS:-$HOME/.config/adbconnect-pins}"
+PINS="${ACONNECT_PINS:-$(sed -n 's/^PINS=//p' "$HOME/.config/adbconnect" 2>/dev/null)}"
+PINS="${PINS:-$HOME/.config/adbconnect-pins}"
 PIN_PORT=5555
 mkdir -p "$(dirname "$STATE")"
 

@@ -108,7 +108,8 @@ ip="$("$ADB" -s "$SERIAL" shell ip route get 1.1.1.1 2>/dev/null \
   | awk '{for (i=1;i<=NF;i++) if ($i=="src") print $(i+1)}')" || true
 [ -n "$ip" ] || { err "could not determine the phone's LAN IP"; exit 1; }
 
-printf 'IP=%s\n' "$ip" > "$CONFIG_FILE"
+other_settings="$(grep -v '^IP=' "$CONFIG_FILE" 2>/dev/null)" || true
+printf '%s\n' ${other_settings:+"$other_settings"} "IP=$ip" > "$CONFIG_FILE"
 chmod 600 "$CONFIG_FILE"
 
 log "done: $CONFIG_FILE -> IP=$ip, token stashed in $TOKEN_FILE"

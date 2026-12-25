@@ -241,6 +241,24 @@ class AconnectTest(ToolTest):
         self.assertNotIn("864209", log + result.stdout + result.stderr)
         self.assertIn("input swipe 540 1872 540 585", log)
 
+    def test_unlock_finds_the_pin_file_named_in_the_config(self):
+        self.register("main MAIN\n")
+        self.attach((TLS.format("MAIN"), "MAIN"))
+        self.write(".config/adbconnect-pins", "main 111111\n")
+        pins = self.write("elsewhere/pins", "main 864209\n")
+        self.write(".config/adbconnect", f"IP=127.0.0.9\nPINS={pins}\n")
+        result = self.run_tool("aconnect", "unlock")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.home / "adb.stdin").read_text(), "input text 864209\n")
+
+    def test_unlock_falls_back_to_the_default_pin_file(self):
+        self.register("main MAIN\n")
+        self.attach((TLS.format("MAIN"), "MAIN"))
+        self.write(".config/adbconnect-pins", "main 864209\n")
+        result = self.run_tool("aconnect", "unlock")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.home / "adb.stdin").read_text(), "input text 864209\n")
+
 
 class BootstrapTest(ToolTest):
     def setUp(self):
@@ -251,6 +269,13 @@ class BootstrapTest(ToolTest):
 
     def bootstrap(self, *args):
         return self.run_tool(self.home / "repo/tools/bootstrap.sh", *args)
+
+    def test_keeps_the_other_settings_in_the_config(self):
+        self.write(".config/adbconnect", "IP=127.0.0.9\nPINS=/elsewhere/pins\n")
+        self.attach((TLS.format("MAIN"), "MAIN"))
+        result = self.bootstrap()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.config / "adbconnect").read_text(), "PINS=/elsewhere/pins\nIP=10.0.0.5\n")
 
     def test_sets_up_the_one_phone_and_keeps_its_token_private(self):
         self.attach(("emulator-5554", "EMULATOR"), (TLS.format("MAIN"), "MAIN"), ("10.0.0.5:41000", "MAIN"))

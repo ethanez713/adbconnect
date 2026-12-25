@@ -61,7 +61,7 @@ serial of the one to set up.
 | File | Holds |
 |---|---|
 | `~/.config/android-device` | Recent endpoints, most-recent-first |
-| `~/.config/adbconnect` | Phone IP — a hint only; `adbwake` rewrites it |
+| `~/.config/adbconnect` | `IP=`: the phone's address, a hint only, which `adbwake` rewrites. `PINS=`: optional path of the PIN file |
 | `~/.config/adbconnect-token` | Auth token, `0600` |
 | `~/.cache/aconnect/awake-*` | Per-transport stamp that throttles the keep-awake ping to one a minute |
 | `~/.config/adbconnect-devices` | Phone registry: `<name> <ro.serialno> [project ...]`, first line is the default |
@@ -77,10 +77,11 @@ to anyone else (`aconnect serial <name>` exits 3). A phone with no projects is o
 rather than choosing a transport themselves; that is the only thing keeping a reserved phone
 clean. Only the default phone is remembered in `~/.config/android-device`.
 
-`aconnect unlock [name]` wakes a PIN-locked phone and enters its PIN from `$ACONNECT_PINS`
-(default `~/.config/adbconnect-pins`, mode 0600, `<name> <pin>` per line), so the PIN
-never appears in a caller's command line or output. It submits once and reports locked or
-unlocked, because repeated wrong PINs start the lock screen's lockout timer.
+`aconnect unlock [name]` wakes a PIN-locked phone and enters its PIN from a mode-0600
+file with one `<name> <pin>` per line: `$ACONNECT_PINS`, else the `PINS=` path in
+`~/.config/adbconnect`, else `~/.config/adbconnect-pins`. The PIN never appears in a caller's
+command line or output. It submits once and reports locked or unlocked, because repeated wrong
+PINs start the lock screen's lockout timer.
 
 ## What it cannot do
 
