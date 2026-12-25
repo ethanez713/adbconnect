@@ -185,6 +185,14 @@ class AconnectTest(ToolTest):
     def register(self, text):
         self.write(".config/adbconnect-devices", text)
 
+    def test_help_and_mistyped_commands_print_usage_and_connect_to_nothing(self):
+        for argument, code in (("--help", 0), ("satus", 2)):
+            with self.subTest(argument):
+                result = self.run_tool("aconnect", argument)
+                self.assertEqual(result.returncode, code)
+                self.assertIn("aconnect pair <ip:pairport>", result.stdout + result.stderr)
+                self.assertFalse((self.home / "adb.log").exists())
+
     def test_serial_prefers_the_service_name_and_drops_its_twin(self):
         self.attach(("10.0.0.5:41000", "MAIN"), (TLS.format("MAIN"), "MAIN"))
         result = self.run_tool("aconnect", "serial")

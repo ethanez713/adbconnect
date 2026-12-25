@@ -515,7 +515,13 @@ devices_report() {
   done < <(attached_transports)
 }
 
+usage() { sed -n '/^# Usage:/,/^#$/s/^# \{0,1\}//p' "$0"; }
+
 case "${1:-}" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
   pair)
     [ $# -ge 3 ] || { err "usage: aconnect pair <ip:pairport> <code> [ip:connectport]"; exit 2; }
     log "adb pair $2"
@@ -586,9 +592,14 @@ case "${1:-}" in
     ep="$(if [ -n "$(registry)" ]; then serial_for 2>/dev/null; else attached_endpoint; fi)"
     [ -n "$ep" ] && ping_awake "$ep"
     ;;
-  *)
+  *:[0-9]*|adb-*)
     try_connect "$1" || { err "connect to $1 failed"; exit 1; }
     land "$1"
+    ;;
+  *)
+    err "not a command or an ip:port: $1"
+    usage >&2
+    exit 2
     ;;
 esac
 
